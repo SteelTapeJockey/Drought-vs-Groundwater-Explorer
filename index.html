@@ -11,7 +11,7 @@
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Spectral:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="assets/app.css?v=ec7d44e93a">
+<link rel="stylesheet" href="assets/app.css?v=387e9e2bdd">
 </head>
 <body data-theme="light">
 
@@ -85,7 +85,19 @@
             </optgroup>
         </select>
         <div class="row"><label><input type="checkbox" id="layer-counties"> County boundaries</label></div>
-        <div class="row"><label><input type="checkbox" id="layer-stations"> Precipitation stations (click one for its record)</label></div>
+        <div class="row"><label><input type="checkbox" id="layer-usdmmap"> Drought Monitor severity by year</label></div>
+        <div id="usdmmap-ctl" class="yr-ctl" style="display:none;">
+          <div class="row2"><select id="usdmmap-level" aria-label="Boundaries to color"><option value="county">By county</option><option value="huc8">By HUC-8</option><option value="huc10" selected>By HUC-10</option></select> <b id="usdmmap-yl"></b></div>
+          <input type="range" id="usdmmap-year" min="2000" max="2026" value="2011" aria-label="Year">
+          <p id="usdmmap-note"></p>
+        </div>
+        <div class="row"><label><input type="checkbox" id="layer-prism"> PRISM precipitation by year</label></div>
+        <div id="prism-ctl" class="yr-ctl" style="display:none;">
+          <div class="row2">Calendar year <b id="prism-yl"></b></div>
+          <input type="range" id="prism-year" min="1895" value="2011" aria-label="Year">
+          <p id="prism-note"></p>
+        </div>
+        <div class="row"><label><input type="checkbox" id="layer-stations" checked> Precipitation stations (click one for its record)</label></div>
         <div id="stn-key" class="chart-key" style="display:none; margin:0 0 8px 21px;"></div>
         <div class="row"><label><input type="checkbox" id="layer-huc10"> HUC‑10 watersheds (click one to select it)</label></div>
         <div class="row" style="margin-left:21px;"><label><input type="checkbox" id="layer-h10krig"> Color by kriged water-level change</label></div>
@@ -660,10 +672,10 @@
     <section class="panel" id="panel-precip" style="display:none;">
       <div class="panel-head"><div><h2>Annual precipitation</h2><p id="precip-caption"></p></div>
         <div class="panel-ctl"><label for="precip-net2">Source</label><select class="selfield" id="precip-net2"></select>
-          <button class="btn" id="stn-show" type="button" style="padding:4px 10px; width:auto;">Show stations on map</button></div></div>
+          <button class="btn" id="stn-show" type="button" style="padding:4px 10px; width:auto;">Hide stations on map</button></div></div>
       <div class="chart-key" id="key-precip"></div>
       <div class="canvas-box" id="precip-strip" style="height:170px;"><canvas id="precip-canvas"></canvas></div>
-      <details class="why"><summary>How to read this, how it's made, and its limits</summary><div><p><b>The bars:</b> total rain and snow, counted as water, for each year, averaged across the area. Blue years are above the average of the years shown, brown years below it, and the dashed line is that average.</p><p><b>How it's made:</b> PRISM, from Oregon State University, estimates precipitation on a 4 km grid using rain gauges, elevation and terrain. It is a well-established estimate, but most grid cells have no gauge in them. Partial years are left out.</p><p><b>Why it could mislead:</b> early decades rest on few gauges. A yearly total says nothing about when or how hard it rained, how much soaked in, or how hot and dry the year was, and all of those affect how much reaches the aquifer.</p><p><b>Check it yourself:</b> use the Source list above this chart to switch to stations inside the area, and turn on Show stations on map to see them. Click any station for its own yearly record, or to use it. If the story changes, it depends on the source.</p></div></details>
+      <details class="why"><summary>How to read this, how it's made, and its limits</summary><div><p><b>The bars:</b> total rain and snow, counted as water, for each year, averaged across the area. Blue years are above the average of the years shown, brown years below it, and the dashed line is that average.</p><p><b>How it's made:</b> PRISM, from Oregon State University, estimates precipitation on a 4 km grid using rain gauges, elevation and terrain. It is a well-established estimate, but most grid cells have no gauge in them. Partial years are left out.</p><p><b>Why it could mislead:</b> early decades rest on few gauges. A yearly total says nothing about when or how hard it rained, how much soaked in, or how hot and dry the year was, and all of those affect how much reaches the aquifer.</p><p><b>Check it yourself:</b> use the Source list above this chart to switch to stations inside the area; the stations are on the map. Click any station for its own yearly record, or to use it. If the story changes, it depends on the source.</p></div></details>
     </section>
 
     <section class="panel" id="panel-hydro">
@@ -756,7 +768,7 @@
     </div>
     <div id="help-body">
       <nav id="help-toc">
-        <a href="#h-trust">How far to trust this</a><a href="#h-about">This dashboard</a><a href="#h-start">Quick start</a><a href="#h-data">Data sources</a><a href="#h-prep">Preparing readings</a><a href="#h-elev">Depth and elevation</a>
+        <a href="#h-trust">How far to trust this</a><a href="#h-about">This dashboard</a><a href="#h-start">Quick start</a><a href="#h-where">Where each dataset appears</a><a href="#h-data">Data sources</a><a href="#h-prep">Preparing readings</a><a href="#h-elev">Depth and elevation</a>
         <a href="#h-comp">Composite hydrograph</a><a href="#h-trend">Trends</a><a href="#h-groups">Groups and clusters</a><a href="#h-krig">Kriged average</a>
         <a href="#h-precip">Precipitation &amp; drought</a><a href="#h-stations">Precipitation stations</a><a href="#h-usdm">Drought Monitor</a><a href="#h-files">Your own files</a><a href="#h-export">Exports</a><a href="#h-limits">Limitations</a><a href="#h-refs">References</a>
       </nav>
@@ -783,6 +795,19 @@
       </ol>
       <p>Nothing is drawn until wells are selected, so the page opens quickly. Well points show from zoom level 9 in, or for the selection.</p>
 
+      <h3 id="h-where">Where each dataset appears</h3>
+      <table class="method-table" style="margin-bottom:10px;">
+        <tr><th>Dataset</th><th>On the map</th><th>In the charts and exports</th></tr>
+        <tr><td>Wells and water levels</td><td>Well markers; color options in Layers &amp; legend; click a well for its record</td><td>Hydrograph, Overview, raw-readings export</td></tr>
+        <tr><td>Readings from published reports</td><td>Part of the wells</td><td>Included in the hydrograph; on/off on the Method tab</td></tr>
+        <tr><td>U.S. Drought Monitor</td><td>Drought Monitor severity by year (county, HUC-8, HUC-10)</td><td>Drought Monitor panel; weekly and yearly exports</td></tr>
+        <tr><td>PRISM precipitation</td><td>PRISM precipitation by year</td><td>Precipitation panel, first chart, drought comparison export</td></tr>
+        <tr><td>Precipitation stations</td><td>Precipitation stations; click one for its record</td><td>Source list above the precipitation chart</td></tr>
+        <tr><td>Kriged HUC-10 water levels</td><td>Color by kriged water-level change</td><td>Line on the hydrograph (feet methods, HUC-10 selected)</td></tr>
+        <tr><td>Kriged HUC-8 models</td><td>Not shown</td><td>Used only as the source of the HUC-10 results</td></tr>
+        <tr><td>Counties, OSE basins, HUC-8s, HUC-10s, aquifer extents, study areas</td><td>Boundary layers; click to select</td><td>Selection for everything above</td></tr>
+        <tr><td>Aquifer, formation and depth attributes</td><td>Well color options</td><td>Data filters, group-by options</td></tr>
+      </table>
       <h3 id="h-data">Data sources</h3>
       <ul>
         <li><b>Water levels (live):</b> the NM Unified Water Data API (wells and depth-to-water readings). It merges USGS-NWIS, the NM Bureau of Geology and Mineral Resources (NMBGMR), NM OSE/ISC SensorThings feeds (Albuquerque, Bernalillo County, PVACD, EBID, NMOSE-Roswell), the ISC Seven Rivers network and the Water Quality Portal. The readings are saved in your browser, refreshed with new readings on later visits and downloaded again in full every 30 days. A download that comes back empty or short never replaces the saved copy.</li>
@@ -907,7 +932,7 @@
       </ul>
 
       <h3 id="h-stations">Precipitation stations</h3>
-      <p>Turn on <i>Precipitation stations</i> in Layers &amp; legend, or use <i>Show stations on map</i> beside the precipitation chart. The layer lists every station reporting precipitation in and just around New Mexico, from RCC-ACIS. Click one for its yearly totals, or choose <i>Use this station</i> to build the precipitation line from your own picks. Picks are a personal choice rather than a boundary average, so the chart labels them as not like for like. Stations in use by the chart get a dark ring. PRISM is the default source and doesn't draw on this list directly, so no ring appears while it's selected.</p>
+      <p>The <i>Precipitation stations</i> layer is on by default. Turn it off in Layers &amp; legend, or with the button beside the precipitation chart. It lists every station reporting precipitation in and just around New Mexico, from RCC-ACIS. Click one for its yearly totals, or choose <i>Use this station</i> to build the precipitation line from your own picks. Picks are a personal choice rather than a boundary average, so the chart labels them as not like for like. Stations in use by the chart get a dark ring. PRISM is the default source and doesn't draw on this list directly, so no ring appears while it's selected.</p>
       <h3 id="h-usdm">U.S. Drought Monitor</h3>
       <p>The dashboard carries a snapshot of the weekly U.S. Drought Monitor statistics for all 33 New Mexico counties, every HUC-8 touching the state and New Mexico as a whole (percent of area in each category, January 2000 on). The Drought Monitor's data service does not allow web pages to call it directly, so the snapshot is stored in this file and needs refreshing to pick up newer weeks; the date shown on the panel is the last week included. Unlike precipitation, this record starts in 2000.</p>
       <p>The comparison is only made where a Drought Monitor figure exists for the same boundary: a county, a HUC-8 with at least 90% of its area in New Mexico, a HUC-10, or the whole state. The Drought Monitor does not publish HUC-10 figures, so they are computed here from its weekly map files (1,400 weeks, on a grid of about 450 m, over the New Mexico part of each HUC-10). The same calculation was checked against the published figures for all 33 counties in all 1,400 weeks: the average difference is 0.05 percentage points and the largest is 3.9. HUC-10s rolled up to the 36 HUC-8s fully inside the state differ from the published HUC-8 figures by 0.04 points on average and at most 2.5. Other selections, and HUC-8s mostly outside the state, get no Drought Monitor comparison, because the wells here are New Mexico wells while the published figure covers the whole boundary. Precipitation is the PRISM 4 km grid (PRISM Group, Oregon State University, read through RCC-ACIS; 1895 on, whole years only) averaged over the same boundary: the published mean for a county, HUC-8 or the state, otherwise the grid cells whose centres fall inside the boundary and inside New Mexico, and for hand-picked wells the cells holding those wells. Early decades rest on few gauges, so treat them with more caution. Stations inside the boundary remain an option on the Method tab; station choices there use only stations inside the boundary (hand-picked wells use a box around the wells). Within a boundary, wells are not spread evenly, and depth or aquifer filters narrow the wells but not the drought figure.</p>
@@ -966,6 +991,6 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.5.1/chart.umd.min.js"></script>
 <script src="assets/data.js?v=27ac4a5208"></script>
 <script src="assets/usdm-data.js?v=a037be5207"></script>
-<script src="assets/app.js?v=aff4b064e6"></script>
+<script src="assets/app.js?v=b1cfecc511"></script>
 </body>
 </html>
