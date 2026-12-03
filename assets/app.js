@@ -1,4 +1,11 @@
 
+// Every control starts at its default, so what the controls say always matches what the page has drawn.
+document.querySelectorAll('input, select, textarea').forEach(el => {
+  if(el.tagName === 'SELECT'){ const opts = [...el.options], d = opts.findIndex(o => o.defaultSelected); el.selectedIndex = d >= 0 ? d : 0; return; }
+  if(el.type === 'checkbox' || el.type === 'radio'){ el.checked = el.defaultChecked; return; }
+  if(el.type !== 'file') el.value = el.defaultValue;
+});
+
 /* =========================================================================
    NM Drought vs Water Level Dashboard
    ========================================================================= */
@@ -29,10 +36,11 @@ const apiState = {live:'idle', liveMsg:'', clusters:'idle', layers:{}, popup:new
 /* -------------------------------------------------------------------- */
 /* 0b. Data comes from the NM Unified Water Data API (OGC API - Features) */
 /* -------------------------------------------------------------------- */
-const API_BASE = 'https://die-pygeoapi-95715287188.us-central1.run.app';
+const API_BASE = NMW.API_BASES[0];       // the Weaver address (nm-water-methods.js)
+const API_OLD_BASE = NMW.API_BASES[1];   // the old Cloud Run address: same data, used only when the Weaver address can't be reached
 const API_PAGE = 10000;                        // the server's maximum page size
 const API_DTW = 'depth_to_water_below_ground_surface';
-const CACHE_VER = 3;
+const CACHE_VER = 4;   // 4: readings re-flagged with the shared qualifier rule (2026-12-02)
 const sleep = ms => new Promise(r=>setTimeout(r, ms));
 async function apiFetch(url, tries, fopts){
   tries = tries || 4; let lastErr;
@@ -43,6 +51,9 @@ async function apiFetch(url, tries, fopts){
       if(!r.ok){ const e = new Error('HTTP '+r.status); e.noRetry = true; throw e; }   // 4xx (not 429): retrying will not help
       return r;
     }catch(e){ lastErr = e; if(e.noRetry) break; if(a < tries-1) await sleep(600 * Math.pow(2, a)); }
+  }
+  if(url.startsWith(API_BASE) && !(lastErr && lastErr.noRetry)){
+    try{ const r = await fetch(API_OLD_BASE + url.slice(API_BASE.length), fopts); if(r.ok) return r; }catch(e){}
   }
   throw lastErr || new Error('API unavailable');
 }
@@ -144,7 +155,7 @@ function readingFlags(p){
   const q = String(p.qualifier || ''), a = String(p.approval_status_normalized || '').toLowerCase(), sp = String(p.source_parameter_name || '');
   let fl = 0;
   if(/^\s*static\s*$/i.test(q)) fl |= 1;
-  if(/pump|affect|foreign|recent|obstruct|nearby|inject|flowing|dry|invalid|equip|other/i.test(q)) fl |= 2;
+  if(NMW.isDisturbed(q)) fl |= 2;   // the shared qualifier rule (nm-water-methods.js): "not affected" does not count
   if(a === 'approved') fl |= 4; else if(a === 'provisional') fl |= 8;
   if(/manual/i.test(sp)) fl |= 16; else if(/^\s*groundwater levels\s*$/i.test(sp)) fl |= 32;
   return fl;
@@ -409,7 +420,7 @@ for(let s=0; s<NSITES; s++){
 function hasElevation(s){ return !isNaN(siteElevation[s]); }
 const escHtml = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // ---- precomputed kriged averages (kriged/ next to the page, or the published GitHub Pages copy) ----
-const KRIG_FALLBACK = 'https://steeltapejockey.github.io/WeaverAPI-Hydrograph-Explorer/kriged/';
+const KRIG_FALLBACK = 'https://steeltapejockey.github.io/Hydrograph-Dashboard/kriged/';
 let krigBaseP = null; const krigFiles = new Map();
 function krigBase(){
   if(!krigBaseP) krigBaseP = (async()=>{
@@ -670,25 +681,22 @@ function monthFlagsFor(s){
   }
   return set;
 }
-// Full-year series with any flagged months left out of that year's reading-weighted average.
+// Full-year series with any flagged months left out: the median of each year's monthly means (the shared yearly value).
 function cleanedFullYearSeries(s){
   if(state.waterYear) return yearSeriesForMonthRangeRaw(s, 1, 12);
-  const flags = monthFlagsFor(s);
-  const raw = siteYearMap.get(s) || [];
-  if(!flags.size) return raw;
   let out = monthFlagCache.clean.get(s);
   if(out) return out;
-  const byYear = new Map();
-  for(const p of siteMonthMap.get(s)){
-    if(flags.has(monthKey(p))) continue;
-    if(!byYear.has(p.year)) byYear.set(p.year, {sum:0, n:0});
-    const acc = byYear.get(p.year); acc.sum += p.avg*p.n; acc.n += p.n;
+  const flags = monthFlagsFor(s), raw = siteYearMap.get(s) || [], byYear = new Map();
+  for(const p of (siteMonthMap.get(s) || [])){
+    if(flags.size && flags.has(monthKey(p))) continue;
+    if(!byYear.has(p.year)) byYear.set(p.year, {m:[], n:0});
+    const acc = byYear.get(p.year); acc.m.push(p.avg); acc.n += p.n;
   }
   const rawByYear = new Map(raw.map(p=>[p.year,p]));
   out = [];
   byYear.forEach((acc,year)=>{
     const r = rawByYear.get(year) || {};
-    out.push({year, avg:acc.sum/acc.n, n:acc.n, min:r.min, max:r.max});
+    out.push({year, avg:OT.median(acc.m), n:acc.n, min:r.min, max:r.max});
   });
   out.sort((a,b)=>a.year-b.year);
   monthFlagCache.clean.set(s, out);
@@ -847,7 +855,7 @@ async function litLoad(){
   if(!litIsOn()){ if(st) st.textContent = 'Off: only API readings (and any file you add below) are used.'; return; }
   try{
     let r = null;
-    for(const u of ['literature-readings.csv', 'https://steeltapejockey.github.io/WeaverAPI-Hydrograph-Explorer/literature-readings.csv']){
+    for(const u of ['literature-readings.csv', 'https://steeltapejockey.github.io/Hydrograph-Dashboard/literature-readings.csv']){
       try{ const x = await fetch(u, {cache:'no-cache'}); if(x.ok){ r = x; break; } }catch(e){}
     }
     if(!r){ if(st) st.textContent = location.protocol === 'file:' ? 'This page was opened from your computer, and the browser does not let it read literature-readings.csv beside it; the GitHub site copy was not found either. Upload the file to GitHub and open the page from the GitHub site.' : 'No literature-readings.csv found next to this page, so only API readings are used.'; return; }
@@ -919,22 +927,19 @@ function yearSeriesForMonthRangeCompute(s, ms, me){
     if(bad.size && bad.has(monthKey(p))) continue;
     // water year (Oct-Dec -> next year), and a range that wraps the new year (e.g. Nov-Feb): months before the wrap count toward the following year
     const yr = ((state.waterYear && p.month >= 10) || (ms > me && p.month >= ms)) ? p.year + 1 : p.year;
-    if(!byYear.has(yr)) byYear.set(yr, {sum:0, n:0});
+    if(!byYear.has(yr)) byYear.set(yr, {m:[], n:0});
     const acc = byYear.get(yr);
-    // Weight each month by its own reading count, not equally — otherwise a month with 1 reading
-    // and a month with 20 readings would count the same, which silently shifts the year's value
-    // away from what "All year" mode reports (that fast path averages every individual reading
-    // equally). Weighting by n here keeps every season filter on the same footing.
-    acc.sum += p.avg * p.n;
-    acc.n += p.n;
+    // the shared yearly value (nm-water-methods.js): the median of the year's monthly means, so a month with 20 readings
+    // counts once, like a month with one (decided 2026-12-01 for every app)
+    acc.m.push(p.avg); acc.n += p.n;
   }
   const out = [];
-  byYear.forEach((acc,year)=> out.push({year, avg: acc.sum/acc.n, n: acc.n}));
+  byYear.forEach((acc,year)=> out.push({year, avg: OT.median(acc.m), n: acc.n}));
   out.sort((a,b)=>a.year-b.year);
   return out;
 }
 
-// Per-site trend (simple least-squares slope of yearly avg vs year) + per-site own mean (for
+// Per-site trend (Theil-Sen slope of yearly values vs year) + per-site own mean (for
 // normalization) + years-of-record count. Re-run whenever the season filter changes, since all
 // three depend on which readings currently count as "this site's data".
 const siteTrend = new Float32Array(NSITES);   // ft/year change in depth-to-water (positive = water table declining)
@@ -951,8 +956,9 @@ function recomputeTrendAndMean(){
     const n = yrs.length;
     siteOwnMean[s] = sumV/n;
     if(n >= 3){
-      const denom = n*sumXX - sumX*sumX;
-      siteTrend[s] = denom !== 0 ? (n*sumXY - sumX*sumY)/denom : NaN;
+      // Theil-Sen (median of pairwise slopes), the estimator the composite and the trend tables use (as Hydrograph)
+      const ts = OT.theilSen(yrs.map(p => p.year), yrs.map(p => p.avg));
+      siteTrend[s] = isFinite(ts.slope) ? ts.slope : NaN;
     } else {
       siteTrend[s] = NaN;
     }
@@ -1003,7 +1009,7 @@ const state = {
   colorBy:'source',
   season:{ monthStart:1, monthEnd:12 },  // 1=Jan..12=Dec; default = all months (no seasonal filter)
   group:{ mode:'off', n:3, breaks:null },
-  waterYear:false,                   // bucket readings by water year (Oct 1 - Sep 30) like USGS OFR 2022-1008
+  waterYear:true,                    // water years (Oct 1 - Sep 30, named by the year they end in) by default in every NM water app
   normalizeStyle:'ft',               // 'ft' = anomaly in feet; 'usgs' = % of each well's own range (Myers 2022, eq. 1)
   yearWindow:{ min:null, max:null }, // only readings inside [min,max] count; wells with none inside drop out
   despike:{ enabled:true, threshold:0.6 }, // filters lone data-entry-error readings out of every well's series
@@ -1315,7 +1321,7 @@ function popupHtml(s){
   let trendTxt = 'not enough data for a trend';
   if(!isNaN(t)){
     const dir = t>0.05 ? 'declining' : (t< -0.05 ? 'recovering' : 'roughly stable');
-    trendTxt = `${dir} — ${(t>=0?'+':'')}${t.toFixed(2)} ft/yr in depth-to-water`;
+    trendTxt = `${dir} — ${(-t>=0?'+':'')}${(-t).toFixed(2)} ft/yr (+ = rising)`;
   }
   if(!seasonIsFullYear()) trendTxt += ' (season-filtered)';
   const inClicked = state.clickSelectedSites.has(s);
@@ -1814,7 +1820,7 @@ function resetEverything(keepArea){
   document.getElementById('group-breaks').value = ''; document.getElementById('group-options').classList.add('hidden');
   state.normalize = false;
   state.normalizeStyle = 'ft'; document.getElementById('normalize-style').value = 'ft';
-  state.waterYear = false; document.getElementById('toggle-wateryear').checked = false;
+  state.waterYear = true; document.getElementById('toggle-wateryear').checked = true;
   document.getElementById('toggle-normalize').checked = false;
   state.showSpaghetti = false;
   document.getElementById('spaghetti-cap').value = 500;
@@ -2469,10 +2475,9 @@ const OT = (()=>{
   function theilSen(x, y){ const n = x.length, sl = []; for(let i=0;i<n;i++) for(let j=i+1;j<n;j++) if(x[j]!==x[i]) sl.push((y[j]-y[i])/(x[j]-x[i]));
     if(!sl.length) return {slope:NaN, intercept:NaN}; const b = median(sl); return {slope:b, intercept:median(y.map((v,i)=>v-b*x[i]))}; }
   // Mann-Kendall with tie correction; y in time order
-  function mannKendall(y){ const n = y.length; let S = 0; for(let i=0;i<n-1;i++) for(let j=i+1;j<n;j++) S += Math.sign(y[j]-y[i]);
-    const cnt = new Map(); y.forEach(v=>cnt.set(v,(cnt.get(v)||0)+1)); let tie = 0; cnt.forEach(t=>{ if(t>1) tie += t*(t-1)*(2*t+5); });
-    const v = (n*(n-1)*(2*n+5)-tie)/18; const z = v>0 ? (S>0 ? (S-1)/Math.sqrt(v) : S<0 ? (S+1)/Math.sqrt(v) : 0) : 0;
-    return {S, z, p:2*(1-normCdf(Math.abs(z)))}; }
+  // Mann-Kendall: the shared test (nm-water-methods.js), tie-corrected, with the AR(1) correction for neighbouring years being
+  // alike when the years x are given (every caller here passes them); significance p < 0.05 (NMW.ALPHA)
+  function mannKendall(y, x){ const r = NMW.mannKendall(y, x); return {S: r.S, z: r.z, p: r.p, f: r.f}; }
   // drop a year when the jump to BOTH neighbours exceeds thr (ft/yr); end years need only their one neighbour
   function spikeFilter(years, vals, thr){ if(!thr || years.length<3) return {years, vals, dropped:0};
     const rate = (i,j)=>Math.abs(vals[j]-vals[i])/Math.abs(years[j]-years[i]), keep = []; let d = 0;
@@ -2521,7 +2526,7 @@ function candidatePoolForSchedule(){
 // "Reading-weighted mean" falls back to the tool's own yearly mean.
 var otDataVer;   // bumped whenever the monthly data are rebuilt (buildSiteMaps)
 let otAnnualCache = {key:null, m:new Map()};
-function otAnnualRaw(s, ms, me){
+function otAnnualRaw(s, ms, me, weighted){
   const months = siteMonthMap.get(s);
   if(!months || !months.length) return [];
   const inRange = ms <= me ? (m => m>=ms && m<=me) : (m => m>=ms || m<=me);
@@ -2531,17 +2536,18 @@ function otAnnualRaw(s, ms, me){
     if(bad.size && bad.has(monthKey(p))) continue;
     // water year (Oct-Dec -> next year), and a range that wraps the new year (e.g. Nov-Feb): months before the wrap count toward the following year
     const yr = ((state.waterYear && p.month >= 10) || (ms > me && p.month >= ms)) ? p.year + 1 : p.year;
-    let a = by.get(yr); if(!a){ a = {v:[], n:0}; by.set(yr, a); }
-    a.v.push(p.avg); a.n += p.n;
+    let a = by.get(yr); if(!a){ a = {v:[], n:0, s:0}; by.set(yr, a); }
+    a.v.push(p.avg); a.n += p.n; a.s += p.avg * p.n;
   }
   const out = [];
-  by.forEach((a, year)=> out.push({year, avg:OT.median(a.v), n:a.n, nm:a.v.length}));
+  by.forEach((a, year)=> out.push({year, avg:weighted ? a.s / a.n : OT.median(a.v), n:a.n, nm:a.v.length}));
   out.sort((a,b)=>a.year-b.year);
   return out;
 }
 function otAnnual(s, ms, me){
   if(ms == null){ ms = state.season.monthStart; me = state.season.monthEnd; }
-  if(state.otp.annual === 'mean') return yearSeriesForMonthRange(s, ms, me);
+  // "Reading-weighted mean" (an option; the shared default is the median of monthly means)
+  if(state.otp.annual === 'mean') return applyYearWindow(despikeSeries(otAnnualRaw(s, ms, me, true), state.despike.threshold));
   const key = [otDataVer, state.waterYear, ms, me, state.despike.enabled, state.despike.threshold].join('|');
   if(otAnnualCache.key !== key) otAnnualCache = {key, m:new Map()};
   let raw = otAnnualCache.m.get(s);
@@ -2573,7 +2579,7 @@ function otWellCompute(s, ms, me){
   Y = sf.years; W = sf.vals;
   const res = {site:s, dropped:sf.dropped, nYears:Y.length, span: Y.length ? Y[Y.length-1]-Y[0] : 0, ok:false};
   if(Y.length < Math.max(2, o.minYears) || res.span < o.minSpan) return res;
-  const ts = OT.theilSen(Y, W), mk = OT.mannKendall(W), z = OT.zscore(W), ns = OT.normalScores(W);
+  const ts = OT.theilSen(Y, W), mk = OT.mannKendall(W, Y), z = OT.zscore(W), ns = OT.normalScores(W);
   res.ok = true; res.years = Y; res.slope = ts.slope; res.p = mk.p;
   res.mapDisp = new Map(Y.map((y,i)=>[y, up*W[i]]));
   res.mapZ = new Map(Y.map((y,i)=>[y, z[i]]));
@@ -2606,10 +2612,10 @@ function otCellWeights(maps, idx, km){
   const ks = idx.map(key), cnt = new Map(); ks.forEach(k => cnt.set(k, (cnt.get(k)||0) + 1));
   return ks.map(k => 1/cnt.get(k));
 }
-// Matched wells: robust two-way fit  value(well, year) = a_well + b_year  over all wells at once (weighted median
-// polish for the median line, alternating least squares for the mean line). Only the part of the well/year network
+// Matched wells: robust two-way fit  value(well, year) = a_well + b_year  over all wells at once (Huber-weighted
+// least squares for the robust line, as in nm-water-methods.js; plain least squares for the mean line). Only the part of the well/year network
 // connected to the best-measured year is used. b is shifted so the first reported year is 0.
-function otFixedEffects(maps, years, minN, km){
+function otFixedEffects(maps, years, minN, km, meanOnly){
   const L = years.length, W = maps.length, yi = new Map(years.map((y,i)=>[y,i]));
   const ow = [], ot = [], ov = [];
   for(let w=0; w<W; w++) maps[w].forEach((v,y)=>{ const t = yi.get(y); if(t !== undefined && isFinite(v)){ ow.push(w); ot.push(t); ov.push(v); } });
@@ -2628,21 +2634,32 @@ function otFixedEffects(maps, years, minN, km){
   const hasW = maps.some(m => m._wt != null && m._wt !== 1);
   if(hasW) for(let i=0;i<N;i++) wt[i] = maps[ow[i]]._wt != null ? maps[ow[i]]._wt : 1;
   if(km) for(let t=0;t<L;t++){ const I = byT[t]; if(!I.length) continue; const ww = otCellWeights(maps, I.map(i=>ow[i]), km); I.forEach((i,k)=> wt[i] *= ww[k]); }
-  const fit = (useMed, iters) => {
-    const a = new Float64Array(W).fill(NaN), b = new Float64Array(L).fill(0);
-    byW.forEach((I, w) => { const v = I.map(i=>ov[i]); a[w] = useMed ? OT.median(v) : v.reduce((x,y)=>x+y,0)/v.length; });
+  // least squares by alternating means (weights wt per reading, times robustness weights h when given), warm start
+  const als = (a, b, h, iters, tol) => {
     for(let it=0; it<iters; it++){
       let ch = 0;
-      for(let t=0;t<L;t++){ const I = byT[t]; if(!I.length) continue; const r = I.map(i=>ov[i] - a[ow[i]]), ww = (km || hasW) ? I.map(i=>wt[i]) : null;
-        const nb = useMed ? otWMedian(r, ww) : otWMean(r, ww); ch = Math.max(ch, Math.abs(nb - b[t])); b[t] = nb; }
-      byW.forEach((I, w) => { const r = I.map(i=>ov[i] - b[ot[i]]); a[w] = useMed ? OT.median(r) : r.reduce((x,y)=>x+y,0)/r.length; });
-      if(ch < 0.002) break;
+      for(let t=0;t<L;t++){ const I = byT[t]; if(!I.length) continue; let s = 0, q = 0;
+        for(const i of I){ const w = wt[i] * (h ? h[i] : 1); s += w * (ov[i] - a[ow[i]]); q += w; }
+        if(q > 0){ const nb = s/q; ch = Math.max(ch, Math.abs(nb - b[t])); b[t] = nb; } }
+      byW.forEach((I, w) => { let s = 0, q = 0; for(const i of I){ const u = h ? h[i] : 1; s += u * (ov[i] - b[ot[i]]); q += u; } if(q > 0) a[w] = s/q; });
+      if(ch < tol) break;
     }
-    return {a, b};
   };
-  const M = fit(true, 60), A = fit(false, 120);
+  const A = {a: new Float64Array(W).fill(NaN), b: new Float64Array(L).fill(0)};
+  byW.forEach((I, w) => { A.a[w] = I.reduce((x,i)=>x+ov[i],0)/I.length; });
+  als(A.a, A.b, null, 150, 0.001);
+  // robust line: the same model fitted by iteratively reweighted least squares with Huber weights (c = 1.345 x robust
+  // scale of the residuals), so outlying readings count less; replaces median polish, which is biased on unbalanced networks
+  const M = {a: Float64Array.from(A.a), b: Float64Array.from(A.b)}, h = new Float64Array(N).fill(1);
+  for(let k=0; !meanOnly && k<10; k++){
+    const res = keep.map(i => Math.abs(ov[i] - M.a[ow[i]] - M.b[ot[i]]));
+    const sc = Math.max(0.05, 1.4826 * OT.median(res)), c = 1.345 * sc;
+    keep.forEach((i, j) => { h[i] = res[j] <= c ? 1 : c / res[j]; });
+    const b0 = Float64Array.from(M.b); als(M.a, M.b, h, 25, 0.001);
+    let ch = 0; for(let t=0;t<L;t++) ch = Math.max(ch, Math.abs(M.b[t] - b0[t])); if(ch < 0.002) break;
+  }
   let first = -1;
-  for(let t=0;t<L;t++){ n[t] = byT[t].length; if(n[t] >= minN){ if(first < 0) first = t; med[t] = M.b[t]; mean[t] = A.b[t]; } }
+  for(let t=0;t<L;t++){ n[t] = new Set(byT[t].map(i => maps[ow[i]]._s != null ? maps[ow[i]]._s : ow[i])).size; if(n[t] >= minN){ if(first < 0) first = t; med[t] = M.b[t]; mean[t] = A.b[t]; } }
   if(first >= 0){ const m0 = M.b[first], a0 = A.b[first]; for(let t=0;t<L;t++) if(med[t] != null){ med[t] -= m0; mean[t] -= a0; } }
   byW.forEach((I, w) => { eff[w] = M.a[w] + (first >= 0 ? M.b[first] : 0); });
   return {med, mean, n, anchor:null, eff};
@@ -3237,7 +3254,7 @@ function computeCompositeFresh(pool){
     window._lastCompositionDiag = composition.diag;
   }catch(e){ console.warn('composition strip', e); }
   const ok = years.map((y,i)=>[y, comp.med[i]]).filter(p=>p[1] != null);
-  const compTrend = ok.length > 3 ? Object.assign(OT.theilSen(ok.map(p=>p[0]), ok.map(p=>p[1])), {p:OT.mannKendall(ok.map(p=>p[1])).p, n:ok.length}) : null;
+  const compTrend = ok.length > 3 ? Object.assign(OT.theilSen(ok.map(p=>p[0]), ok.map(p=>p[1])), {p:OT.mannKendall(ok.map(p=>p[1]), ok.map(p=>p[0])).p, n:ok.length}) : null;
   const sl = used.map(w=>w.slope).filter(isFinite);
   const slopeStats = sl.length ? {median:OT.median(sl), ci:OT.bootMedianCI(sl, Math.max(50, Math.min(400, Math.floor(2e6/sl.length))), 5), falling:sl.filter(x=>x<0).length, n:sl.length, sig:used.filter(w=>w.p < .05).length} : null;
   return Object.assign(base, {
@@ -3416,7 +3433,6 @@ function renderAllWells(set){
 const ACIS_URL = 'https://data.rcc-acis.org/MultiStnData';
 // ---- precipitation stations on the map ----
 const stnView = {list: null, loading: false, layer: L.layerGroup(), renderer: null, used: new Set(), picks: new Map(), chart: null};
-map.createPane('stationPane').style.zIndex = 615;
 const stnKeyOf = s => s.sids[0];
 const stnCoco = s => s.sids.some(x => / 10$/.test(x));
 const stnSpan = s => { const r = s.valid_daterange && s.valid_daterange[0]; return r && r[0] ? (Date.parse(r[1]) - Date.parse(r[0])) / 3.156e10 : 0; };
@@ -3434,22 +3450,48 @@ function stnKey(){
     {kind: 'hollow', color: K.wet, label: 'Shorter record'},
     {kind: 'hollow', color: '#16324f', label: stnView.picks.size ? 'Picked or in use' : 'In use by the precipitation chart'}]);
 }
+function stnStatus(msg, retry){
+  let el = document.getElementById('stn-status');
+  if(!msg){ if(el) el.remove(); return; }
+  if(!el){ el = document.createElement('div'); el.id = 'stn-status'; document.getElementById('mapwrap').appendChild(el); }
+  el.textContent = msg;
+  if(retry){ const b = document.createElement('button'); b.type = 'button'; b.textContent = 'Try again'; b.addEventListener('click', () => { stnView.failed = false; stnLoad(); }); el.appendChild(b); }
+}
+// the stored list first, because it draws at once and works however the page is opened; then the live service
+function stnFromFile(){
+  return new Promise((resolve, reject) => {
+    const meta = document.querySelector('meta[name="stations"]'); if(!meta) return reject(new Error('no stored list'));
+    const s = document.createElement('script'); s.src = meta.content;
+    s.onload = () => { try{ resolve(loadGz(STATIONS_B64)); }catch(e){ reject(e); } }; s.onerror = () => reject(new Error('stored list missing'));
+    document.head.appendChild(s);
+  });
+}
+async function stnFromLive(){
+  let err;
+  for(let tries = 0; tries < 3; tries++){
+    try{
+      const r = await fetch('https://data.rcc-acis.org/StnMeta', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({bbox: '-109.5,30.9,-102.5,37.4', meta: 'name,sids,ll,elev,valid_daterange', elems: 'pcpn'})});
+      if(!r.ok) throw new Error('ACIS HTTP ' + r.status);
+      const j = await r.json(); if(j.error) throw new Error(j.error);
+      return j.meta || [];
+    }catch(e){ err = e; await new Promise(res => setTimeout(res, 1500 * (tries + 1))); }
+  }
+  throw err;
+}
 async function stnLoad(){
   if(stnView.list || stnView.loading) return;
-  stnView.loading = true; stnKey();
+  stnView.loading = true; stnKey(); stnStatus('Loading precipitation stations…');
   try{
-    const r = await fetch('https://data.rcc-acis.org/StnMeta', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({bbox: '-109.5,30.9,-102.5,37.4', meta: 'name,sids,ll,elev,valid_daterange', elems: 'pcpn'})});
-    if(!r.ok) throw new Error('ACIS HTTP ' + r.status);
-    const j = await r.json(); if(j.error) throw new Error(j.error);
-    stnView.list = (j.meta || []).filter(s => s.ll && s.sids && s.sids.length);
-    stnView.renderer = L.canvas({pane: 'stationPane'});
+    let meta; try{ meta = await stnFromFile(); }catch(e){ meta = await stnFromLive(); }
+    stnView.list = meta.filter(s => s.ll && s.sids && s.sids.length);
     stnView.list.forEach(s => {
-      s._m = L.circleMarker([s.ll[1], s.ll[0]], Object.assign({pane: 'stationPane', renderer: stnView.renderer}, stnStyle(s))).bindPopup(() => stnPopup(s), {maxWidth: 340, minWidth: 300});
+      s._m = L.circleMarker([s.ll[1], s.ll[0]], Object.assign({pane: 'wellsPane'}, stnStyle(s))).bindPopup(() => stnPopup(s), {maxWidth: 340, minWidth: 300});
       s._m.on('popupopen', () => stnChart(s));
       s._m.on('popupclose', () => { if(stnView.chart){ stnView.chart.destroy(); stnView.chart = null; } });
       s._m.addTo(stnView.layer);
     });
-  }catch(e){ console.warn('stations', e); stnView.failed = true; }
+    stnStatus('');
+  }catch(e){ console.warn('stations', e); stnView.failed = true; stnStatus('Could not load the precipitation stations.', true); }
   stnView.loading = false; stnKey();
 }
 function stnSetOn(on){
@@ -3501,10 +3543,128 @@ function stnMirror(){
   b.innerHTML = a.innerHTML; b.value = a.value;
 }
 stnMirror();
+// ---- yearly map keys share one small box in the corner of the map ----
+const yearKeys = {ctl: null, usdm: '', prism: ''};
+function yearKeyRefresh(){
+  const html = [yearKeys.usdm, yearKeys.prism].filter(Boolean).join('');
+  if(!html){ if(yearKeys.ctl){ map.removeControl(yearKeys.ctl); yearKeys.ctl = null; } return; }
+  if(!yearKeys.ctl){ const C = L.control({position: 'bottomright'}); C.onAdd = () => { const d = L.DomUtil.create('div', 'year-key'); L.DomEvent.disableClickPropagation(d); return d; }; C.addTo(map); yearKeys.ctl = C; }
+  yearKeys.ctl.getContainer().innerHTML = html;
+}
+const keyBar = (title, colors, labels, id) => `<div class="year-key-row"><b>${title}</b><div class="yk-bar">${colors.map(c => `<i style="background:${c}"></i>`).join('')}</div><div class="yk-lab">${labels.map(l => `<span>${l}</span>`).join('')}</div>${id ? `<div id="${id}" class="yk-val"></div>` : ''}</div>`;
+
+// ---- Drought Monitor by year, from the stored weekly figures ----
+const USDM_MAP_BINS = [50, 100, 200, 300, 400], USDM_MAP_COLORS = ['#f4f1e6', '#FFFF00', '#FCD37F', '#FFAA00', '#E60000', '#730000'];
+const usdmMap = {on: false, layer: null, cache: new Map(), renderer: null, seq: 0};
+function usdmMapValue(code, year){
+  if(!USDM.c[code]) return null;
+  const k = code + '|' + (state.waterYear ? 'w' : 'c');
+  if(!usdmMap.cache.has(k)) usdmMap.cache.set(k, usdmYearly(usdmWeekly({w: [{fips: code, w: 1}]}).dsci));
+  const v = usdmMap.cache.get(k).get(year);
+  return v == null ? null : v;
+}
+async function usdmMapDraw(){
+  const my = ++usdmMap.seq, level = document.getElementById('usdmmap-level').value, year = +document.getElementById('usdmmap-year').value, note = document.getElementById('usdmmap-note');
+  document.getElementById('usdmmap-yl').textContent = year;
+  let feats, codeOf, nameOf;
+  if(level === 'county'){ feats = countyFeatures; codeOf = f => String(f.properties.GEOID); nameOf = f => f.properties.NAME + ' County'; }
+  else if(level === 'huc8'){ feats = hucFeatures; codeOf = f => String(f.properties.huc8); nameOf = f => f.properties.name; }
+  else {
+    if(usdmH10.state === 'idle') usdmH10Load();
+    if(usdmH10.state === 'loading'){ note.textContent = 'Loading HUC-10 figures…'; return; }
+    if(usdmH10.state === 'failed'){ note.textContent = 'The HUC-10 figures could not be loaded. Try county or HUC-8.'; return; }
+    const gj = await huc10Load(); if(my !== usdmMap.seq) return;
+    feats = gj ? gj.features : []; codeOf = f => String(f.properties.huc10); nameOf = f => f.properties.name;
+  }
+  if(!feats || !feats.length){ note.textContent = 'Boundaries are still loading.'; return; }
+  if(usdmMap.layer){ map.removeLayer(usdmMap.layer); usdmMap.layer = null; }
+  usdmMap.renderer = usdmMap.renderer || L.canvas({pane: 'refPane'});
+  const colorOf = v => { let i = 0; while(i < USDM_MAP_BINS.length && v >= USDM_MAP_BINS[i]) i++; return USDM_MAP_COLORS[i]; };
+  let shown = 0;
+  const list = feats.filter(f => { const v = usdmMapValue(codeOf(f), year); if(v == null) return false; shown++; return true; });
+  usdmMap.layer = L.geoJSON({type: 'FeatureCollection', features: list}, {pane: 'refPane', renderer: usdmMap.renderer,
+    style: f => ({stroke: true, color: '#6b6b5e', weight: .4, fill: true, fillColor: colorOf(usdmMapValue(codeOf(f), year)), fillOpacity: .68}),
+    onEachFeature: (f, l) => l.bindTooltip(() => `${escHtml(nameOf(f))}: severity ${Math.round(usdmMapValue(codeOf(f), year))} of 500 in ${year}`, {sticky: true})}).addTo(map);
+  const source = level === 'huc10' ? 'Calculated from the weekly maps, New Mexico part only.' : 'Published figures' + (level === 'huc8' ? ', which cover each whole HUC-8, including any part outside New Mexico.' : '.');
+  note.textContent = `${shown} ${level === 'county' ? 'counties' : level === 'huc8' ? 'HUC-8s' : 'HUC-10s'}. Yearly average of the weekly severity index, 0 to 500. ${source} Years need at least 40 weeks.`;
+  yearKeys.usdm = keyBar(`Drought Monitor severity, ${year}`, USDM_MAP_COLORS, ['0', '100', '200', '300', '400', '500']);
+  yearKeyRefresh();
+}
+function usdmMapSet(on){
+  usdmMap.on = on; document.getElementById('usdmmap-ctl').style.display = on ? 'block' : 'none';
+  if(on){ usdmMapDraw(); return; }
+  usdmMap.seq++; if(usdmMap.layer){ map.removeLayer(usdmMap.layer); usdmMap.layer = null; }
+  yearKeys.usdm = ''; yearKeyRefresh();
+}
+document.getElementById('layer-usdmmap').addEventListener('change', e => usdmMapSet(e.target.checked));
+document.getElementById('usdmmap-level').addEventListener('change', () => { if(usdmMap.on) usdmMapDraw(); });
+document.getElementById('usdmmap-year').addEventListener('input', () => { if(usdmMap.on) usdmMapDraw(); });
+
+// ---- PRISM by year: the 4 km grid, clipped to New Mexico ----
+const PRISM_MAP_BINS = [5, 10, 15, 20, 30, 40], PRISM_MAP_COLORS = ['#f6e8c3', '#dfe8c7', '#b6dcc8', '#7fc4cd', '#4a97c9', '#2b63a8', '#16336e'];
+const prismMap = {on: false, img: null, cache: new Map(), mask: null, grid: null, seq: 0};
+const prismLastYear = new Date().getFullYear() - 1;
+document.getElementById('prism-year').max = prismLastYear; document.getElementById('prism-year').value = 2011;
+const mercY = lat => Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360));
+async function prismMapDraw(){
+  const my = ++prismMap.seq, year = +document.getElementById('prism-year').value, note = document.getElementById('prism-note');
+  document.getElementById('prism-yl').textContent = year;
+  if(!countyFeatures.length){ note.textContent = 'County boundaries are still loading.'; return; }
+  try{
+    if(!prismMap.cache.has(year)){
+      note.textContent = 'Loading…';
+      const r = await fetch(PRISM_URL, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({bbox: '-109.1,31.3,-103,37.05', sdate: String(year), edate: String(year), grid: '21', meta: 'll', elems: [{name: 'pcpn', interval: 'yly', duration: 'yly', reduce: 'sum'}]})});
+      if(!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json(); if(j.error) throw new Error(j.error);
+      prismMap.cache.set(year, j.data[0][1]);
+      if(!prismMap.grid) prismMap.grid = {lat: j.meta.lat.map(row => row[0]), lon: j.meta.lon[0]};
+    }
+    if(my !== prismMap.seq) return;
+    const G = prismMap.grid, vals = prismMap.cache.get(year), nr = G.lat.length, nc = G.lon.length;
+    if(!prismMap.mask){ countyFeatures.forEach(f => { f._pieces = f._pieces || piecesFromGeom(f.geometry); }); prismMap.mask = G.lat.map(la => G.lon.map(lo => countyFeatures.some(f => pointInPieces(lo, la, f._pieces)))); }
+    // resample rows so the image lines up in the map's projection
+    const dy = G.lat[1] - G.lat[0], dx = G.lon[1] - G.lon[0], top = G.lat[nr - 1] + dy / 2, bot = G.lat[0] - dy / 2, west = G.lon[0] - dx / 2, east = G.lon[nc - 1] + dx / 2;
+    const H = nr * 2, cv = document.createElement('canvas'); cv.width = nc; cv.height = H;
+    const c = cv.getContext('2d'), im = c.createImageData(nc, H), hex = PRISM_MAP_COLORS.map(h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)));
+    const mT = mercY(top), mB = mercY(bot);
+    for(let y = 0; y < H; y++){
+      const m = mT - (y + .5) / H * (mT - mB), la = (2 * Math.atan(Math.exp(m)) - Math.PI / 2) * 180 / Math.PI, r = Math.min(nr - 1, Math.max(0, Math.round((la - G.lat[0]) / dy)));
+      for(let x = 0; x < nc; x++){
+        const v = vals[r][x]; if(!prismMap.mask[r][x] || v == null || v <= 0) continue;
+        let i = 0; while(i < PRISM_MAP_BINS.length && v >= PRISM_MAP_BINS[i]) i++;
+        const o = (y * nc + x) * 4, h = hex[i]; im.data[o] = h[0]; im.data[o + 1] = h[1]; im.data[o + 2] = h[2]; im.data[o + 3] = 185;
+      }
+    }
+    c.putImageData(im, 0, 0);
+    if(prismMap.img) map.removeLayer(prismMap.img);
+    prismMap.img = L.imageOverlay(cv.toDataURL(), [[bot, west], [top, east]], {pane: 'refPane', interactive: false}).addTo(map);
+    prismMap.year = year;
+    note.textContent = 'Estimated total for the calendar year, from PRISM through RCC-ACIS. Hover over the map to read a value.';
+    yearKeys.prism = keyBar(`PRISM precipitation, ${year} (in)`, PRISM_MAP_COLORS, ['0', '5', '10', '15', '20', '30', '40+'], 'prism-val');
+    yearKeyRefresh();
+  }catch(e){ if(my === prismMap.seq) note.textContent = 'Could not load PRISM for this year: ' + (e.message || e); }
+}
+function prismMapSet(on){
+  prismMap.on = on; document.getElementById('prism-ctl').style.display = on ? 'block' : 'none';
+  if(on){ prismMapDraw(); return; }
+  prismMap.seq++; if(prismMap.img){ map.removeLayer(prismMap.img); prismMap.img = null; }
+  yearKeys.prism = ''; yearKeyRefresh();
+}
+document.getElementById('layer-prism').addEventListener('change', e => prismMapSet(e.target.checked));
+{ const sl = document.getElementById('prism-year'); let tm = null;
+  sl.addEventListener('input', () => { document.getElementById('prism-yl').textContent = sl.value; clearTimeout(tm); tm = setTimeout(() => { if(prismMap.on) prismMapDraw(); }, 250); }); }
+map.on('mousemove', e => {
+  if(!prismMap.on || !prismMap.grid || !prismMap.img) return;
+  const el = document.getElementById('prism-val'); if(!el) return;
+  const G = prismMap.grid, r = Math.round((e.latlng.lat - G.lat[0]) / (G.lat[1] - G.lat[0])), x = Math.round((e.latlng.lng - G.lon[0]) / (G.lon[1] - G.lon[0])), row = prismMap.cache.get(prismMap.year);
+  const ok = row && r >= 0 && r < G.lat.length && x >= 0 && x < G.lon.length && prismMap.mask[r][x] && row[r][x] > 0;
+  el.textContent = ok ? `At the pointer: ${row[r][x].toFixed(1)} in` : '';
+});
 document.getElementById('precip-net2').addEventListener('change', e => { const a = document.getElementById('precip-net'); a.value = e.target.value; a.dispatchEvent(new Event('change')); });
 document.getElementById('precip-net').addEventListener('change', e => { document.getElementById('precip-net2').value = e.target.value; });
 document.getElementById('layer-stations').addEventListener('change', e => stnSetOn(e.target.checked));
 document.getElementById('stn-show').addEventListener('click', () => stnSetOn(!document.getElementById('layer-stations').checked));
+stnSetOn(document.getElementById('layer-stations').checked);   // on by default
 const precip = {cache: new Map(), seq: 0, chart: null, last: null};
 function precipArea(result){
   const sel = state.areaSelection;
@@ -3624,9 +3784,16 @@ function precipCorrelation(result, S){
   const all = []; let best = null;
   for(let k = 1; k <= 15; k++){ const spi = spiK(k); if(!spi) continue; const c = corr(spi); if(!c) continue; const e = {k, r: c.r, n: c.n, spi}; all.push(e); if(!best || c.r > best.r) best = e; }
   if(!best) return null;
+  // Could it be chance? Picking the best of 15 periods with slow-changing water levels gives high r by chance, so the same
+  // search is repeated with the years of precipitation shuffled (NMW.shuffleTest, shared with Small Water Systems: 300 tries,
+  // fixed seed). A link is reported only when a match this strong came up in 5% of the tries or fewer.
+  const spiQ = (k, Q) => { const acc = []; Q.forEach((v, y) => { let s = 0, n = 0; for(let j = 0; j < k; j++){ const x = Q.get(y - j); if(x != null){ s += x; n++; } } if(n === k) acc.push([y, s / k]); });
+    if(acc.length < 10) return null; const ns = OT.normalScores(acc.map(p => p[1])); return new Map(acc.map((p, i) => [p[0], ns[i]])); };
+  const T = NMW.shuffleTest(P, all, (k, Q) => { const spi = spiQ(k, Q), c = spi && corr(spi); return c ? c.r : null; });
+  all.forEach(e => { e.pOne = T.pOne.get(e.k); });
   const pick = document.getElementById('dr-k') ? document.getElementById('dr-k').value : 'best';
   const chosen = pick === 'best' ? best : (all.find(e => e.k === +pick) || best);
-  return {k: best.k, r: best.r, n: best.n, all, chosen, sgi, detr};
+  return {k: best.k, r: best.r, n: best.n, all, chosen, sgi, detr, p: T.p, r95: T.r95};
 }
 // ---- the time charts share one x layout, one hover line and one set of shaded drought years ----
 const STACK_NARROW = window.innerWidth < 600, STACK_LEFT = STACK_NARROW ? 54 : 74, STACK_RIGHT = STACK_NARROW ? 40 : 58;
@@ -3709,7 +3876,21 @@ function hydroKey(){
     if(stackView.dry.size){ const e = document.createElement('span'); e.className = 'k-item k-dry'; e.innerHTML = keySwatch({kind: 'box', color: hexA(cs.getPropertyValue('--c-dry').trim(), .25)}) + '<span>' + escHtml(DRY_LABEL) + '</span>'; k.appendChild(e); }
   });
 }
-function showPanel(id, on){ document.getElementById(id).style.display = on ? '' : 'none'; }
+function showPanel(id, on){ document.getElementById(id).style.display = on ? '' : 'none'; syncDashTabs(); }
+const DASH_EMPTY = {precip: ['panel-precip', 'panel-pair'], usdm: ['panel-usdm'], conf: ['panel-confidence']};
+function syncDashTabs(){ Object.entries(DASH_EMPTY).forEach(([tab, ids]) => { const e = document.getElementById('empty-' + tab); if(e) e.style.display = ids.every(i => document.getElementById(i).style.display === 'none') ? '' : 'none'; }); }
+function showDashTab(name){
+  document.querySelectorAll('.dash-tab').forEach(p => { p.hidden = p.id !== 'dt-' + name; });
+  document.querySelectorAll('#dash-tabs [data-dash-tab]').forEach(b => { const on = b.dataset.dashTab === name; b.classList.toggle('active', on); b.setAttribute('aria-selected', String(on)); });
+  document.getElementById('dash').scrollTop = 0;
+}
+document.addEventListener('click', e => { const b = e.target.closest('[data-dash-tab]'); if(!b) return; e.preventDefault(); showDashTab(b.dataset.dashTab); });
+document.getElementById('dash-tabs').addEventListener('keydown', e => {
+  if(e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+  const tabs = [...document.querySelectorAll('#dash-tabs [data-dash-tab]')], i = tabs.indexOf(document.activeElement); if(i < 0) return;
+  const n = tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length]; n.focus(); showDashTab(n.dataset.dashTab);
+});
+syncDashTabs();
 function setFindings(head, sub){
   document.getElementById('find-head').textContent = head;
   document.getElementById('dr-caption').textContent = sub || '';
@@ -3717,6 +3898,9 @@ function setFindings(head, sub){
 }
 const drFmt = v => v == null ? '–' : (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2);
 const drStrength = r => r < 0.1 ? 'no clear link' : r < 0.3 ? 'weak link' : r < 0.6 ? 'moderate link' : 'strong link';
+// a link counts only when the best match beats 95% of the shuffled tries (NMW.DROUGHT_ALPHA = 0.05), as in Small Water Systems
+const drPass = C => C && C.r >= 0.1 && C.p != null && C.p <= NMW.DROUGHT_ALPHA;
+const drLinkWord = (C, E) => E === C.chosen && E.k === C.k ? (drPass(C) ? drStrength(E.r) : 'could be chance (p ' + (C.p < .01 ? '< 0.01' : '= ' + C.p.toFixed(2)) + ')') : (E.pOne != null && E.pOne <= NMW.DROUGHT_ALPHA ? drStrength(E.r) : 'could be chance');
 const drHead = r => r < 0.1 ? 'No clear link between precipitation and water levels'
   : r < 0.3 ? 'Weak link: water levels only loosely follow precipitation'
   : r < 0.6 ? 'Moderate link: water levels partly follow precipitation'
@@ -3744,7 +3928,7 @@ function renderDrought(result, C){
     {kind: 'line', color: K.index, width: 1.75, dash: '5,3', label: `Precipitation index, ${E.k}-year average (up = wetter)`, ds: [1]},
     {kind: 'box', color: hexA(K.dry, .25), label: DRY_LABEL}], drCharts[0]);
   renderKey('key-period', [
-    {kind: 'box', color: K.water, label: `The ${E.k}-year period shown in the first chart`},
+    {kind: 'box', color: K.water, label: `The ${E.k}-year period shown on the Summary tab`},
     {kind: 'box', color: hexA(K.water, .35), label: 'Other periods: water is higher after wetter periods'}].concat(C.all.some(e => e.r <= 0) ? [{kind: 'box', color: hexA(K.dry, .5), label: 'Below zero: water is lower after wetter periods'}] : []));
   renderKey('key-scatter', [
     {kind: 'dot', color: K.dry, label: 'Drought year (index below −1)'},
@@ -3761,17 +3945,17 @@ function renderDrought(result, C){
       scales: {x: {min: -3, max: 3, grid: {color: K.border}, ticks: {color: K.muted, stepSize: 1}, title: {display: true, text: `Precipitation index, ${E.k}-year (SD)`, color: K.muted}}, y: {min: -3, max: 3, grid: {color: K.border}, ticks: {color: K.muted, stepSize: 1}, title: {display: true, text: 'Water level (SD)', color: K.muted}}}}}));
   const tile = (k, v, s) => `<div class="dr-card"><span class="k">${k}</span><b>${v}</b><span class="s">${s}</span></div>`;
   document.getElementById('dr-cards').innerHTML =
-    tile('Correlation with precipitation', `r = ${E.r.toFixed(2)}`, `${drStrength(E.r)}, ${E.n} years`) +
+    tile('Correlation with precipitation', `r = ${E.r.toFixed(2)}`, `${drLinkWord(C, E)}, ${E.n} years`) +
     tile('Precipitation period', `${E.k} yr`, E.k === C.k ? 'the best fit of 1 to 15 years' : `your choice; best fit is ${C.k} yr (r = ${C.r.toFixed(2)})`) +
     tile('Water level in drought years', `${drFmt(md)} SD`, `${dry.length} years, index below −1`) +
     tile('Water level in wet years', `${drFmt(mw)} SD`, `${wet.length} years, index above +1`);
-  document.getElementById('find-head').textContent = drHead(E.r);
-  document.getElementById('dr-caption').textContent = (C.r < 0.1
-      ? `Water levels here show no clear link to precipitation over any period from 1 to 15 years; pumping or other causes dominate.`
+  document.getElementById('find-head').textContent = drPass(C) ? drHead(E.r) : 'No link to precipitation that stands out from chance';
+  document.getElementById('dr-caption').textContent = (!drPass(C)
+      ? `Water levels here show no link to precipitation that stands out from chance over any period from 1 to 15 years (best: ${C.k} yr, r = ${C.r.toFixed(2)}; a match this strong came up in ${Math.round(C.p * 100)}% of ${NMW.SHUFFLES} tries with the years of precipitation shuffled). Pumping or other causes may dominate.`
       : `Water levels follow the precipitation of the previous ${C.k} year${C.k > 1 ? 's' : ''} most closely (r = ${C.r.toFixed(2)}): ${C.k >= 5 ? 'a slow aquifer response, typical of deep or thick aquifers.' : C.k >= 2 ? 'a response lagging dry and wet spells by a few years.' : 'a quick response to each year\'s rain and snow.'}`) +
     (C.k === 15 ? ' The correlation is still rising at 15 years, so the aquifer may respond to even longer dry and wet periods.' : '') +
     (E.k !== C.k ? ` The charts show the ${E.k}-year period you chose.` : '') +
-    ' The best fit is picked from 15 tries and neighbouring years are not independent, so treat r as an upper estimate.' +
+    (drPass(C) ? ` A match this strong came up in ${C.p < .01 ? 'under 1' : Math.round(C.p * 100)}% of ${NMW.SHUFFLES} tries with the years of precipitation shuffled (5% or fewer counts as a link).` : '') +
     (C.detr ? ' Water levels have the long-term trend removed.' : '');
   stackRedraw(); hydroKey();
 }
@@ -3783,7 +3967,7 @@ async function precipUpdate(result){
   if(state.showAllWells) return hide('Live from the RCC-ACIS web service when an area is selected.', 'Overview of every selected well', 'The drought comparison needs a composite. Turn off Overview on the Method tab to see it.');
   if(!result || !result.xvals || !result.xvals.length){
     const picked = state.areaSelection || state.clickSelectedSites.size || state.statewideOk;
-    return hide('Live from the RCC-ACIS web service when an area is selected.', picked ? 'No composite for this selection' : 'Pick an area to compare drought and water levels', picked ? 'The hydrograph panel below says what is missing.' : 'Choose a county, basin, watershed or aquifer on the Area tab, or draw a polygon on the map.');
+    return hide('Live from the RCC-ACIS web service when an area is selected.', picked ? 'No composite for this selection' : 'Pick an area to compare drought and water levels', picked ? 'The Water levels tab says what is missing.' : 'Choose a county, basin, watershed or aquifer on the Area tab, or draw a polygon on the map.');
   }
   const net = document.getElementById('precip-net').value, area = precipArea(result), T = net === 'prism' ? prismTarget(result, area) : null;
   stnView.used = new Set(); stnRestyle();
@@ -3791,7 +3975,7 @@ async function precipUpdate(result){
   const y0 = Math.max(1895, result.xvals[0]);
   if(st) st.textContent = 'Loading precipitation from RCC-ACIS…';
   setFindings('Loading precipitation…', net === 'prism' ? 'Fetching PRISM for the selected area.' : 'Fetching station records from RCC-ACIS for the selected area.');
-  let P; try{ P = net === 'prism' ? await prismFetch(result, T) : await precipFetch(area, y0, net); }catch(e){ if(my === precip.seq){ const m = 'Could not load precipitation: ' + (e.message || e); hide(m, 'Could not load precipitation', (e.message || String(e)) + '. The hydrograph below is unaffected.'); } return; }
+  let P; try{ P = net === 'prism' ? await prismFetch(result, T) : await precipFetch(area, y0, net); }catch(e){ if(my === precip.seq){ const m = 'Could not load precipitation: ' + (e.message || e); hide(m, 'Could not load precipitation', (e.message || String(e)) + '. The Water levels tab is unaffected.'); } return; }
   if(my !== precip.seq) return;
   const S = precipSeries(P, result.xvals, net);
   if(!S || !S.tot.some(v => v != null)){ const m = net === 'pick' ? 'None of the stations you picked has 5 years with at least 10 months of data.' : net === 'prism' ? 'PRISM returned no values for this area.' : `No precipitation stations with 5+ complete years in this area${net === 'coco' ? ' (CoCoRaHS only)' : ''}.`; return hide(m, 'No precipitation record for this area', m); }
@@ -3833,6 +4017,7 @@ function renderCompStrip(result){
   compCharts.forEach(c => c.destroy()); compCharts = [];
   const C = result && result.composition;
   fw.style.display = 'none';
+  document.querySelector('#dash-tabs .tab-flag').hidden = true;
   if(!C || !chart || state.showAllWells){ showPanel('panel-confidence', false); return; }
   showPanel('panel-confidence', true);
   const K = chartInk(), dep = state.valueMode === 'depth';
@@ -3849,7 +4034,8 @@ function renderCompStrip(result){
   const S = C.shift;
   if(C.warn){
     fw.style.display = 'block';
-    fw.innerHTML = `<b>Check the wells behind this result.</b> Around ${S.from}–${S.to}, the wells measured sit about ${S.km.toFixed(0)} km from the middle of all the wells, and their water levels were trending differently from the rest. Part of what the composite shows in those years could come from that. See Data confidence at the bottom of the page.`;
+    document.querySelector('#dash-tabs .tab-flag').hidden = false;
+    fw.innerHTML = `<b>Check the wells behind this result.</b> Around ${S.from}–${S.to}, the wells measured sit about ${S.km.toFixed(0)} km from the middle of all the wells, and their water levels were trending differently from the rest. Part of what the composite shows in those years could come from that. <a href="#" data-dash-tab="conf">See the Data confidence tab.</a>`;
   }
   const sameWell = {
     ns: 'This method compares each well with its own history, so differences in depth don\'t enter directly.',
@@ -3877,7 +4063,7 @@ const usdmH10 = {state: 'idle'};
 function usdmH10Load(){
   if(usdmH10.state !== 'idle') return;
   usdmH10.state = 'loading';
-  const done = ok => { usdmH10.state = ok ? 'ready' : 'failed'; if(usdmResult) renderUsdm(usdmResult); };
+  const done = ok => { usdmH10.state = ok ? 'ready' : 'failed'; if(usdmResult) renderUsdm(usdmResult); if(usdmMap.on) usdmMapDraw(); };
   const s = document.createElement('script');
   const meta = document.querySelector('meta[name="usdm-huc10"]');
   s.src = meta ? meta.content : 'assets/usdm-huc10.js';
@@ -4069,7 +4255,7 @@ function renderChart(){
   };
 
   if(!result){
-    setFindings('No composite for this selection', 'The hydrograph panel below says what is missing.');
+    setFindings('No composite for this selection', 'The Water levels tab says what is missing.');
     empty.style.display = 'flex';
     canvas.style.display = 'none';
     const hasSelection = set && set.size > 0, d = otLastDiag;
@@ -4557,7 +4743,7 @@ function updateAccSummaries(){
 /* -------------------------------------------------------------------- */
 /* 12. Single-well hydrograph + export (CSV / GeoJSON / PNG)             */
 /* -------------------------------------------------------------------- */
-const singleWell = { site:null, chart:null, flag:true, mode:'depth', method:'weighted' };
+const singleWell = { site:null, chart:null, flag:true, mode:'depth', method:'median' };   // the shared yearly value
 // Raw monthly readings of one well, optionally with likely-bad months flagged, plus yearly means
 // (reading-weighted, flagged months left out). Pure function of the data -> easy to test.
 function singleWellData(s, flag, method){
@@ -4889,7 +5075,7 @@ function openSingleWell(s){
   singleWell.flag = state.despike.enabled;
   singleWell.mode = state.valueMode === 'elevation' ? 'elevation' : 'depth';
   document.getElementById('sw-flag').checked = singleWell.flag;
-  singleWell.method = 'weighted'; document.getElementById('sw-method').value = 'weighted';
+  singleWell.method = 'median'; document.getElementById('sw-method').value = 'median';
   document.getElementById('sw-mode-depth').classList.toggle('active', singleWell.mode==='depth');
   document.getElementById('sw-mode-elev').classList.toggle('active', singleWell.mode==='elevation');
   document.getElementById('single-well-modal').classList.remove('hidden');
@@ -4915,6 +5101,7 @@ document.getElementById('sw-geojson').addEventListener('click', ()=>{
 document.getElementById('sw-png').addEventListener('click', singleWellImage);
 // Composite / overview chart -> PNG with a title block (area, well count, schedule, settings)
 document.getElementById('btn-export-hydrograph-png').addEventListener('click', ()=>{
+  showDashTab('water'); if(chart) chart.resize();
   if(!chart || document.getElementById('hydrograph-canvas').style.display === 'none'){ toast('No hydrograph to export yet.'); return; }
   const src = document.getElementById('hydrograph-canvas'), dpr = Math.max(1, src.width / Math.max(1, src.clientWidth || src.width));
   const cs = getComputedStyle(document.body);
@@ -5059,20 +5246,20 @@ const API_LAYERS = [
     classes:[[1,'#c1652f','≤ 1 reading / yr'],[4,'#c9a227','1–4 / yr'],[12,'#5a9c8c','4–12 / yr'],[Infinity,'#0f6e63','> 12 / yr']]},
   {id:'wl_amp',     group:'Water levels', label:'Seasonal amplitude (mean, ft)', coll:'nm_seasonal_amplitude', props:'mean_amplitude_ft', num:p=>p.mean_amplitude_ft,
     classes:[[1,'#2f7fc1','< 1 ft'],[5,'#5a9c8c','1–5 ft'],[15,'#c9a227','5–15 ft'],[Infinity,'#c1652f','> 15 ft']]},
-  {id:'wq_mcl',     group:'Water quality', label:'Drinking-water MCL exceedances', coll:'nm_mcl_exceedance', props:'any_exceedance,exceedance_count',
+  {id:'wq_mcl',     group:'Water quality', label:'Drinking-water standard exceedances (MCL or secondary)', coll:'nm_mcl_exceedance', props:'any_exceedance,exceedance_count',
     val:p=> p.any_exceedance==null ? null : (!p.any_exceedance ? 'no exceedance' : (p.exceedance_count>=3 ? '3+ exceedances' : p.exceedance_count+(p.exceedance_count===1?' exceedance':' exceedances')))},
   {id:'wq_wqi',     group:'Water quality', label:'Water quality index (CCME)', coll:'nm_wqi', props:'wqi_class', val:p=>p.wqi_class},
   {id:'wq_tds',     group:'Water quality', label:'TDS class', coll:'nm_tds_summary', props:'tds_class', val:p=>p.tds_class},
   {id:'wq_hard',    group:'Water quality', label:'Hardness', coll:'nm_hardness', props:'hardness_class', val:p=>p.hardness_class},
-  {id:'wq_type',    group:'Water quality', label:'Water type (Piper)', coll:'nm_water_type', props:'water_type', val:p=>p.water_type},
+  {id:'wq_type',    group:'Water quality', label:'Water type (same-date ions)', coll:'nm_water_type', props:'water_type', val:p=>p.water_type},
   {id:'wq_sar',     group:'Water quality', label:'Sodium adsorption ratio class', coll:'nm_sar', props:'sar_class', val:p=>p.sar_class},
   {id:'wq_ion',     group:'Water quality', label:'Ion-balance QA', coll:'nm_ion_balance', props:'balance_class', val:p=>p.balance_class},
   {id:'wq_as',      group:'Water quality', label:'Arsenic, latest (vs 0.01 mg/L MCL)', coll:'nm_arsenic_summary', props:'latest_value', num:p=>p.latest_value, classes:mclClasses(0.01,'mg/L')},
-  {id:'wq_no3',     group:'Water quality', label:'Nitrate, latest (vs 10 mg/L MCL)', coll:'nm_nitrate_summary', props:'latest_value', num:p=>p.latest_value, classes:mclClasses(10,'mg/L')},
+  {id:'wq_no3',     group:'Water quality', label:'Nitrate as N, latest (vs 10 mg/L MCL)', coll:'nm_nitrate_summary', props:'latest_value', num:p=>p.latest_value, classes:mclClasses(10,'mg/L')},
   {id:'wq_f',       group:'Water quality', label:'Fluoride, latest (vs 4 mg/L MCL)', coll:'nm_fluoride_summary', props:'latest_value', num:p=>p.latest_value, classes:mclClasses(4,'mg/L')},
   {id:'wq_u',       group:'Water quality', label:'Uranium, latest (vs 0.03 mg/L MCL)', coll:'nm_uranium_summary', props:'latest_value', num:p=>p.latest_value, classes:mclClasses(0.03,'mg/L')},
-  {id:'wq_so4',     group:'Water quality', label:'Sulfate, latest (vs 250 mg/L)', coll:'nm_sulfate_summary', props:'latest_value', num:p=>p.latest_value, classes:mclClasses(250,'mg/L')},
-  {id:'wq_cl',      group:'Water quality', label:'Chloride, latest (vs 250 mg/L)', coll:'nm_chloride_summary', props:'latest_value', num:p=>p.latest_value, classes:mclClasses(250,'mg/L')}
+  {id:'wq_so4',     group:'Water quality', label:'Sulfate, latest (vs 250 mg/L secondary standard)', coll:'nm_sulfate_summary', props:'latest_value', num:p=>p.latest_value, classes:mclClasses(250,'mg/L')},
+  {id:'wq_cl',      group:'Water quality', label:'Chloride, latest (vs 250 mg/L secondary standard)', coll:'nm_chloride_summary', props:'latest_value', num:p=>p.latest_value, classes:mclClasses(250,'mg/L')}
 ];
 function apiLayerById(id){ return API_LAYERS.find(l=>l.id === id); }
 function apiClassOf(spec, p){
@@ -5088,7 +5275,13 @@ async function apiLoadLayer(id){
   if(cached && cached.byIdx) return cached;
   if(cached && cached.promise) return cached.promise;
   const promise = (async()=>{
-    const {features} = await apiFeatures(spec.coll, {properties:'source,id,' + spec.props});
+    // the corrected chemistry published by the Chemistry Explorer (nitrate as N, non-detects 0, water type and charge balance
+    // from same-date ions) replaces the API's own tables; if it can't be read, the API's rows with the nitrate fix
+    let features = null;
+    if(NMW.WQ_CORRECTED_COLLECTIONS.includes(spec.coll)){
+      try{ features = NMW.correctedFeatures(await NMW.loadCorrectedWQ(), spec.coll); }catch(e){ console.warn('corrected chemistry', e); }
+    }
+    if(!features) features = (await apiFeatures(spec.coll, {properties:'source,id,' + spec.props})).features.map(f => ({properties: NMW.fixApiProperties(spec.coll, f.properties || {})}));
     const byIdx = new Map(), counts = new Map();
     for(const f of features){
       const p = f.properties, s = apiSiteIdx(p.source, p.id); if(s == null) continue;
@@ -5122,7 +5315,7 @@ function apiLegendRows(){
   const rows = L_.order.map(c=>`<div class="lg-row"><span class="swatch" style="background:${L_.colors.get(c)}"></span><span class="k">${c} <span style="color:var(--muted)">(${(L_.counts.get(c)||0).toLocaleString()})</span></span></div>`);
   rows.push(`<div class="lg-row"><span class="swatch" style="background:#c9cdc4"></span><span class="k">No API record <span style="color:var(--muted)">(${(NSITES - L_.matched).toLocaleString()})</span></span></div>`);
   if(spec.note) rows.push(`<div class="lg-row" style="color:var(--muted); font-size:10.5px;">${spec.note}</div>`);
-  rows.push(`<div class="lg-row" style="color:var(--muted); font-size:10.5px;">Source: NM Unified Water Data API · ${spec.coll}</div>`);
+  rows.push(`<div class="lg-row" style="color:var(--muted); font-size:10.5px;">Source: NM Unified Water Data API · ${spec.coll}${NMW.WQ_CORRECTED_COLLECTIONS.includes(spec.coll) ? ', corrected by the NM Water Chemistry Explorer (nitrate as N, non-detects 0, same-date ions)' : ''}</div>`);
   return rows;
 }
 async function apiSelectLayer(id){
@@ -5139,7 +5332,7 @@ async function apiSelectLayer(id){
 
 /* ---- D. Popup: live per-well attributes ---- */
 const POPUP_API = [
-  ['nm_waterlevel_trends',   (p,s)=>'API trend: <b>' + (p.trend_category || 'n/a') + '</b>' + (p.slope_per_year != null ? ' (' + p.slope_per_year + ' ' + (p.slope_units || 'ft/yr') + (p.mk_p_value != null ? ', p ' + (p.mk_p_value < 0.001 ? '< 0.001' : '= ' + p.mk_p_value) : '') + (p.mk_tau != null ? ', tau ' + p.mk_tau : '') + (p.span_years != null ? ', ' + p.span_years + ' yr span' : '') + ')' : '') + (s != null && !isNaN(siteTrend[s]) ? ' · this tool: ' + (siteTrend[s] >= 0 ? '+' : '') + siteTrend[s].toFixed(2) + ' ft/yr' : '')],
+  ['nm_waterlevel_trends',   (p,s)=>'API trend: <b>' + (p.trend_category || 'n/a') + '</b>' + (p.slope_per_year != null ? ' (' + (Math.round(-p.slope_per_year * 1000) / 1000) + ' ' + (p.slope_units || 'ft/yr') + ', + = rising' + (p.mk_p_value != null ? ', p ' + (p.mk_p_value < 0.001 ? '< 0.001' : '= ' + p.mk_p_value) : '') + (p.mk_tau != null ? ', tau ' + p.mk_tau : '') + (p.span_years != null ? ', ' + p.span_years + ' yr span' : '') + ')' : '') + (s != null && !isNaN(siteTrend[s]) ? ' · this tool: ' + (siteTrend[s] >= 0 ? '+' : '') + siteTrend[s].toFixed(2) + ' ft/yr' : '')],
   ['nm_waterlevel_data_density', p=>p.observations_per_year != null ? 'Sampling: <b>' + Number(p.observations_per_year).toLocaleString() + ' readings/yr</b>' + (p.mean_interval_days != null ? ' (every ' + p.mean_interval_days + ' d on average)' : '') : null],
   ['nm_monitoring_recency',  p=>'Monitoring: <b>' + p.status + '</b>' + (p.days_since_last != null ? ' (' + Number(p.days_since_last).toLocaleString() + ' d since last reading)' : '')],
   ['nm_mcl_exceedance',      p=>'MCL: <b>' + (p.any_exceedance ? 'exceeds ' + (()=>{ try{ return JSON.parse(p.exceeded_analytes).join(', '); }catch(e){ return p.exceeded_analytes; } })() : 'none exceeded') + '</b>'],
@@ -5249,9 +5442,9 @@ async function fetchRawTimeseries(siteIdxs, onProgress){
 /* -------------------------------------------------------------------- */
 /* 19. Reading quality, API well statistics / water-quality filters, chemistry series */
 /* -------------------------------------------------------------------- */
-state.readQ = {static:false, noDisturbed:false, approved:false, method:'all'};
+state.readQ = {static:false, noDisturbed:true, approved:false, method:'all'};   // disturbed readings left out by default in every NM water app
 if(!state.filters.api) state.filters.api = defaultFilters().api;
-function readQDefault(){ const q = state.readQ; return !q.static && !q.noDisturbed && !q.approved && q.method === 'all'; }
+function readQDefault(){ const q = state.readQ; return !q.static && q.noDisturbed && !q.approved && q.method === 'all'; }
 function readPass(){
   const q = state.readQ;
   return fl=>{
@@ -5333,8 +5526,8 @@ function readQFromControls(){
 ['rq-static','rq-nodist','rq-approved','rq-method'].forEach(id=>document.getElementById(id).addEventListener('change', readQFromControls));
 function resetReadQ(apply){
   const was = !readQDefault();
-  state.readQ = {static:false, noDisturbed:false, approved:false, method:'all'};
-  document.getElementById('rq-static').checked = false; document.getElementById('rq-nodist').checked = false; document.getElementById('rq-approved').checked = false; document.getElementById('rq-method').value = 'all';
+  state.readQ = {static:false, noDisturbed:true, approved:false, method:'all'};
+  document.getElementById('rq-static').checked = false; document.getElementById('rq-nodist').checked = true; document.getElementById('rq-approved').checked = false; document.getElementById('rq-method').value = 'all';
   if(was && apply) applyReadingQuality();
 }
 (()=>{
@@ -5391,7 +5584,8 @@ function passesApiFilters(s, A){
   if(A.slopeMin!=null || A.slopeMax!=null || A.sig || A.cat || A.span!=null){
     if(!apiTables.trend) return true;
     if(!t) return false;
-    const sl = t.slope_per_year;
+    // the API's slope is in depth to water (+ = deeper); the filter's numbers are water level, + = rising (shared sign convention)
+    const sl = t.slope_per_year == null ? null : -t.slope_per_year;
     if((A.slopeMin!=null || A.slopeMax!=null) && sl == null) return false;
     if(A.slopeMin!=null && sl < A.slopeMin) return false;
     if(A.slopeMax!=null && sl > A.slopeMax) return false;
@@ -5482,3 +5676,71 @@ document.getElementById('sw-chem-sel').addEventListener('change', swChemLoad);
 setTimeout(()=>{ apiLoadClusters().catch(e=>{ console.warn('clusters failed', e); apiState.clusters = 'error'; }); }, 400);
 BOOT.ui.done();
 })().catch(e=>{ console.error(e); if(window.__bootFail) window.__bootFail(e); });
+
+// ---- vertical datum: NGVD 1929 site elevations converted to NAVD 1988 ------------------------------------
+// About 17,000 USGS wells (and a few NMBGMR wells) give their land-surface elevation in NGVD 1929, the rest (and USGS 3DEP)
+// in NAVD 1988. In New Mexico NAVD 88 is 0.5 to 6 ft higher than NGVD 29, so mixing them puts wells several feet apart in
+// elevation mode for no physical reason. The shift below is NOAA's VERTCON 3 (NCAT service, geodesy.noaa.gov/api/ncat),
+// sampled on a 0.25-degree grid over the state (31-37.5 N, 109.5-102.25 W, values in 0.01 ft, sampled 2026-11-09) and
+// interpolated bilinearly; within a cell the grid differs from VERTCON by a few tenths of a foot at most. Each well's datum
+// comes from nm-site-metadata.json (the site table next to the page), loaded the first time elevation mode is used.
+var HX_VC = {lat0: 31.0, lon0: -109.5, step: 0.25, ny: 27, nx: 30, v: [265,252,309,262,248,239,235,238,222,212,206,203,203,203,202,196,176,185,182,178,166,179,151,96,92,105,109,92,77,75,267,256,272,295,250,240,228,234,206,200,196,193,189,199,209,189,189,192,215,162,173,143,127,101,48,86,94,86,81,114,258,271,309,300,248,235,227,212,199,193,192,183,182,180,192,219,204,179,199,163,170,147,136,113,95,111,102,99,105,119,240,292,280,268,247,254,235,207,190,189,185,181,157,202,215,224,194,171,176,210,180,162,153,142,139,129,116,117,128,125,235,253,242,253,256,262,234,209,180,206,190,193,182,204,242,225,216,166,170,212,179,165,151,159,158,137,131,138,137,115,158,191,267,263,248,253,236,216,202,200,205,173,203,194,203,220,188,195,195,213,179,166,157,171,169,139,131,133,143,124,187,216,240,252,304,278,259,275,228,240,193,192,213,192,186,216,231,222,236,186,169,156,162,162,158,126,111,122,119,116,208,242,230,252,290,293,277,307,235,194,201,196,192,190,203,319,252,233,201,175,158,157,152,157,156,126,108,102,97,102,252,242,307,298,273,312,314,327,244,234,201,224,195,195,210,295,259,225,211,182,178,160,159,172,159,134,123,119,107,108,245,271,280,337,350,281,338,310,248,225,211,252,212,205,228,290,250,231,218,191,188,158,156,175,158,150,136,136,127,119,289,306,287,322,352,334,317,315,268,248,221,213,237,212,225,306,244,238,208,190,161,178,173,181,171,157,148,134,130,127,358,362,324,283,374,307,336,320,341,262,231,217,232,261,238,252,242,244,228,201,183,187,199,202,187,169,154,147,141,140,399,355,371,334,343,350,300,289,312,319,254,251,228,262,265,260,280,250,236,222,198,191,204,203,194,170,171,168,155,155,381,295,329,312,321,326,333,323,334,275,258,252,261,282,277,305,273,254,249,226,210,194,209,195,178,179,185,187,174,161,282,297,286,296,303,333,342,312,284,297,280,239,262,291,267,279,274,255,248,235,219,201,204,206,204,206,194,179,170,160,295,286,314,326,330,349,347,368,315,325,289,248,267,289,279,276,271,263,242,233,217,231,238,227,214,210,198,186,179,170,327,323,301,335,345,349,392,361,330,286,282,272,265,294,286,325,303,280,254,241,234,242,215,205,201,193,198,188,180,169,309,308,331,343,357,390,335,378,419,333,275,293,299,305,327,329,304,268,245,250,226,220,224,193,195,190,175,186,175,172,326,345,317,318,329,393,370,383,356,342,317,299,326,301,330,339,313,305,307,296,243,209,210,211,195,186,173,160,166,154,316,355,347,297,316,344,351,369,346,330,335,327,385,344,351,399,394,346,316,287,265,243,236,208,217,207,195,176,174,184,290,351,345,355,302,315,332,338,344,356,355,371,435,371,330,420,485,364,336,307,276,266,249,224,223,220,216,191,183,181,302,342,400,307,307,317,337,355,352,364,375,406,344,362,339,382,434,425,364,285,272,258,269,254,250,237,220,198,184,170,290,363,407,318,311,352,344,335,337,366,411,411,417,456,390,381,480,408,320,297,282,317,301,280,273,246,219,191,166,160,325,360,322,298,296,310,328,340,375,409,441,457,456,498,430,415,479,470,384,336,310,340,336,304,277,251,229,192,120,152,312,305,292,299,340,366,386,400,403,400,464,477,517,509,423,404,432,530,447,385,362,360,342,318,337,249,219,201,193,154,313,302,320,355,406,411,421,432,448,452,448,504,540,457,412,397,423,512,436,392,335,338,289,286,292,268,245,218,194,158,338,324,357,388,401,455,495,474,523,466,606,561,556,459,407,395,453,449,388,358,324,298,284,242,246,247,237,216,189,156]};
+function hxVertconFt(lon, lat){
+  const G = HX_VC, fy = (lat - G.lat0) / G.step, fx = (lon - G.lon0) / G.step;
+  const y0 = Math.max(0, Math.min(G.ny - 2, Math.floor(fy))), x0 = Math.max(0, Math.min(G.nx - 2, Math.floor(fx)));
+  const ty = Math.max(0, Math.min(1, fy - y0)), tx = Math.max(0, Math.min(1, fx - x0)), at = (y, x) => G.v[y * G.nx + x] / 100;
+  return (1 - ty) * ((1 - tx) * at(y0, x0) + tx * at(y0, x0 + 1)) + ty * ((1 - tx) * at(y0 + 1, x0) + tx * at(y0 + 1, x0 + 1));
+}
+var hxDatum = {on: true, loaded: false, p: null, of: null, shifted: 0, ngvd: 0, navd: 0, unknown: 0, orig: null, note: ''};
+async function hxDatumLoad(){
+  if(hxDatum.p) return hxDatum.p;
+  hxDatum.p = (async () => {
+    const meta = await rawEnsureLoaded();
+    if(!meta || !meta.R || !meta.R.sites){ hxDatum.note = 'The site table (nm-site-metadata.json) is not next to the page, so vertical datums are unknown and site elevations are used as given.'; return false; }
+    const hd = parseCsv(meta.R.sites_header.replace(/\r$/, ''))[0] || [], iD = hd.indexOf('vertical_datum');
+    if(!meta.sitesLines) meta.sitesLines = rawInflate(meta.R.sites).split('\n');
+    const byKey = new Map();
+    meta.sitesLines.forEach(l => { if(!l) return; const f = parseCsv(l.replace(/\r$/, ''))[0] || []; byKey.set(f[0] + '\u0001' + f[1], String(f[iD] || '').trim().toUpperCase()); });
+    hxDatum.of = new Array(NSITES);
+    for(let s = 0; s < NSITES; s++) hxDatum.of[s] = byKey.get(rawWellKey(s)) || '';
+    hxDatum.orig = Float32Array.from(siteElevApi);
+    hxDatum.loaded = true; return true;
+  })();
+  return hxDatum.p;
+}
+// sets siteElevApi from the original values, shifted where the datum is NGVD 29 and the option is on; returns true if anything changed
+function hxDatumApply(){
+  if(!hxDatum.loaded) return false;
+  let shifted = 0, ngvd = 0, navd = 0, unk = 0, changed = false;
+  for(let s = 0; s < NSITES; s++){
+    const e0 = hxDatum.orig[s]; if(isNaN(e0)) continue;
+    const dt = hxDatum.of[s]; let e = e0;
+    if(/NGVD/.test(dt)){ ngvd++; const r = SITES[s]; if(hxDatum.on && r[1] != null && r[2] != null){ e = e0 + hxVertconFt(r[1], r[2]); shifted++; } }
+    else if(/NAVD/.test(dt)) navd++; else unk++;
+    if(siteElevApi[s] !== e){ siteElevApi[s] = e; changed = true; }
+  }
+  Object.assign(hxDatum, {shifted, ngvd, navd, unknown: unk});
+  return changed;
+}
+function hxDatumStatus(){
+  const el = document.getElementById('datum-status'); if(!el) return;
+  if(!hxDatum.loaded){ el.textContent = hxDatum.note || 'Vertical datums load the first time elevation mode is used.'; return; }
+  el.textContent = `Site elevations: ${hxDatum.navd.toLocaleString()} wells in NAVD 88, ${hxDatum.ngvd.toLocaleString()} in NGVD 29` + (hxDatum.on ? ` (raised to NAVD 88 by VERTCON, +0.5 to +6 ft)` : ' (used as given)') + `, ${hxDatum.unknown.toLocaleString()} with no datum recorded (used as given). 3DEP elevations are NAVD 88.`;
+}
+async function hxDatumEnsure(){
+  if(state.valueMode !== 'elevation') return;
+  const ok = await hxDatumLoad();
+  if(ok && hxDatumApply()){ demApply(); renderChart(); if(state.activeSet && state.activeSet.size) demCheck([...state.activeSet]); }
+  hxDatumStatus();
+}
+function hxDatumInit(){
+  const row = document.getElementById('dem-row'); if(!row || document.getElementById('datum-fix')) return;
+  const w = document.createElement('div'); w.style.margin = '8px 0 0';
+  w.innerHTML = '<label style="display:flex; gap:6px; align-items:flex-start; font-size:12px;"><input type="checkbox" id="datum-fix" checked style="margin-top:2px;"> Convert NGVD 1929 site elevations to NAVD 1988 (NOAA VERTCON), so all wells and 3DEP share one datum</label><p class="hint" id="datum-status" style="margin-top:2px;"></p>';
+  row.appendChild(w);
+  w.querySelector('#datum-fix').addEventListener('change', e => { hxDatum.on = e.target.checked; if(hxDatumApply()){ demApply(); renderChart(); if(state.activeSet && state.activeSet.size) demCheck([...state.activeSet]); } hxDatumStatus(); });
+  document.querySelectorAll('.mode-btn').forEach(b => b.addEventListener('click', () => { hxDatumEnsure(); }));
+  hxDatumStatus();
+}
+hxDatumInit();
+window.__hx = Object.assign(window.__hx || {}, {get datum(){ return hxDatum; }});
